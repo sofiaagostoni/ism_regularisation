@@ -80,19 +80,20 @@ class TVLoss(nn.Module):
         return tot_var
     
     def grad_3D(self, x):
-    
-        x = x[:,1].unsqueeze(1)
+        """
+        Gradiente di forward_3D (TV solo sul piano a fuoco, indice 1), con la forma di x:
+        zero sul piano fuori fuoco. Prima restituiva (1, 1, N, N), che nel solver veniva
+        sommato per broadcasting a ENTRAMBI i piani (TV del piano a fuoco anche sul piano 0).
+        """
+        x_in = x[:, 1:2]
 
-        grad_x, grad_y = grad(x)
+        grad_x, grad_y = grad(x_in)
         norm_gradient = grad_x**2 + grad_y**2  # Modulo quadrato del gradiente
 
         denom = torch.sqrt( norm_gradient + self.eps**2)
 
-        new_grad_x = grad_x / denom
-        new_grad_y = grad_y / denom
-        new_grad = - divergen(new_grad_x, new_grad_y)
-        tv_grad =  new_grad
-        
+        tv_grad = torch.zeros_like(x)
+        tv_grad[:, 1:2] = - divergen(grad_x / denom, grad_y / denom)
         return tv_grad
 
 
@@ -166,8 +167,11 @@ class l1Loss(nn.Module):
         return torch.ones_like(x)
     
     def grad_3D(self,x):
-        x = x[:,1:2]
-        return torch.ones_like(x)
+        # gradiente di forward_3D (L1 solo sul piano a fuoco), con la forma di x:
+        # zero sul piano fuori fuoco (prima (1, 1, N, N) -> broadcasting su entrambi i piani)
+        g = torch.zeros_like(x)
+        g[:, 1:2] = 1.0
+        return g
 
 
 
@@ -190,3 +194,48 @@ def l1_smooth_grad(image):
 
 
 
+
+
+class PlaneWeightedPrior:
+    """
+    Prior 3D con un lambda per piano, per x di forma (1, 2, N, N)
+    (piano 0 = fuori fuoco, piano 1 = a fuoco, come in generate_meas_ism_3D):
+
+        R(x) = lam_in * R0(x[:, 1]) + lam_out * R0(x[:, 0])
+
+    R0 = 'tv' (TV smooth sqrt(|grad x|^2 + eps^2), come TVLoss.forward_3D) o 'l1'.
+    I pesi sono DENTRO la prior: usare il solver con lam = 1 e lam_lipschitz = self.lam_max.
+    Con lam_out = 0 equivale a TVLoss.forward_3D / grad_3D (solo piano a fuoco) con lam = lam_in.
+    """
+    def __init__(self, lam_in, lam_out, kind="tv", eps=1e-2):
+        if kind not in ("tv", "l1"):
+            raise ValueError(f"kind deve essere 'tv' o 'l1', non {kind}")
+        self.lam_in, self.lam_out = float(lam_in), float(lam_out)
+        self.kind, self.eps = kind, eps
+        self.lam_max = max(self.lam_in, self.lam_out)
+        self._w = torch.tensor([self.lam_out, self.lam_in]).view(1, 2, 1, 1)
+
+    def weights(self, x):
+        return self._w.to(device=x.device, dtype=x.dtype)
+
+    def forward(self, x):
+        if self.kind == "tv":
+            gx, gy = grad(x)
+            per_pixel = torch.sqrt(gx ** 2 + gy ** 2 + self.eps ** 2)
+        else:
+            per_pixel = x.abs()
+        return (self.weights(x) * per_pixel).sum()
+
+    def grad(self, x):
+        if self.kind == "tv":
+            gx, gy = grad(x)
+            denom = torch.sqrt(gx ** 2 + gy ** 2 + self.eps ** 2)
+            g = -divergen(gx / denom, gy / denom)
+        else:
+            g = torch.ones_like(x)          # come l1Loss.grad (x >= 0)
+        return self.weights(x) * g
+
+    def prox(self, z, lam, tau):
+        """Soft-thresholding per piano (L1): soglia lam * tau * lam_piano."""
+        t = self.weights(z) * lam * tau
+        return torch.sign(z) * torch.clamp(z.abs() - t, min=0.0)

@@ -21,7 +21,7 @@ from opt_functions.Solver_functions import *
 from opt_functions.Data_manager.real_data_load import *
 from opt_functions.Solver_functions.projected_gradient import *
 from opt_functions.Solver_functions.regularizations import *
-from opt_functions.Solver_functions.white_opt_princ import *
+from opt_functions.Solver_functions.white_opt_pnp import *
 from opt_functions.Solver_functions.Kulback_libler import *
 
 from microssim import MicroSSIM, micro_structural_similarity
@@ -200,8 +200,8 @@ for lam in lambdas_to_test:
         results = solver.solve(y=ds["noise_image"])
         x_final = results['x_result']
 
-        whiteness_val, z_mean_val, z_mean_true_val = compute_whiteness(
-            x_final, ds["noise_image"], ds["ground_truth"],
+        whiteness_val, z_mean_val = compute_whiteness(
+            x_final, ds["noise_image"],
             ds["physics"], ds["back_vec"], hparams['IS_3D'], mask_type='masked'
         )
 

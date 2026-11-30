@@ -75,224 +75,9 @@ def pnp_ism(y, back, parameters_pnp, device):
     return x_k_succ, funct.detach(), iter_err.detach(), norm2.detach(), psnr_vec.detach(), ssim_vec.detach()
 
 
-def standardize(Y, lam):
-    """
-    lam: scalare (float o tensor)
-    """
-    lam = torch.as_tensor(lam, device=Y.device, dtype=Y.dtype)
-    Z = (Y - lam) / torch.sqrt(lam)
-    return Z
-
-
-def T_fun(lam):
-    """Calcola T(λ) = 1 / (1 - exp(-λ)) in float64"""
-    # Cast a float64 per il calcolo interno
-    lam64 = lam.to(torch.float64)
-    
-    # Calcolo con maggiore precisione
-    res = 1.0 / (1.0 - torch.exp(-lam64))
-    
-    # Ritorna in float32
-    return res.to(torch.float32)
-
-def V_fun(lam):
-    """Calcola V(λ) in float64"""
-    lam64 = lam.to(torch.float64)
-    exp_neg_lam = torch.exp(-lam64)
-    
-    # Formula: (1 - (1+λ)exp(-λ)) / (1 - exp(-λ))^2
-    num = 1.0 - (1.0 + lam64) * exp_neg_lam +1e-10
-    den = (1.0 - exp_neg_lam)**2 + 2e-10
-    
-    # Nota: Rimosso l'epsilon manuale poiché float64 gestisce meglio i valori piccoli.
-    # Se lam è esattamente 0, den sarà 0.
-    res = num / den
-    
-    return res.to(torch.float32)
-
-
-
-def compute_truncation_stats_eps(lam, eps):
-    """
-    Calcola Valore Atteso e Varianza vettorizzando le operazioni per la massima velocità su GPU.
-    """
-    lam64 = lam.to(torch.float64)
-    
-    # Evitiamo log(0) mettendo un limite inferiore infinitesimo a lambda
-    lam_safe = torch.clamp(lam64, min=1e-12) 
-    
-    k = int(math.floor(eps))
-    
-    # 1. Creiamo un tensore z con tutti i valori da 0 a k direttamente sulla stessa GPU di lam
-    z = torch.arange(k + 1, dtype=torch.float64, device=lam.device)
-    
-    # 2. Aggiungiamo una dimensione fittizia a lam per poter eseguire il "broadcasting"
-    # Se lam è shape (Batch,), diventa (Batch, 1) in modo da incrociarsi con z che è shape (k+1,)
-    lam_ext = lam_safe.unsqueeze(-1)
-    
-    # 3. Calcoliamo i logaritmi delle probabilità tutto in una volta
-    # torch.lgamma(z + 1) è l'equivalente matematico di ln(z!)
-    log_prob_z = -lam_ext + z * torch.log(lam_ext) - torch.lgamma(z + 1.0)
-    
-    # Torniamo alle probabilità lineari (exp annulla il log)
-    prob_z = torch.exp(log_prob_z)
-    
-    # 4. Calcoliamo le somme (S0, S1, S2) collassando l'ultima dimensione (dim=-1)
-    S0 = prob_z.sum(dim=-1)
-    S1 = (z * prob_z).sum(dim=-1)
-    S2 = ((z ** 2) * prob_z).sum(dim=-1)
-    
-    # T_eps(lambda) = 1 / (1 - S0)
-    T_eps = 1.0 / (1.0 - S0 + 1e-12)
-    
-    # Valore Atteso
-    E_eps = T_eps * (lam64 - S1)
-    
-    # Varianza
-    Var_eps = T_eps * (lam64 * (1.0 + lam64) - S2) - (E_eps ** 2)
-    Var_eps = torch.clamp(Var_eps, min=1e-12)
-    
-    # Rimuoviamo la dimensione fittizia per tornare alla shape originale e passiamo a float32
-    return E_eps.squeeze(-1).to(torch.float32), Var_eps.squeeze(-1).to(torch.float32)
-
-
-
-def standardize_unbiased_masked(Y, lam):
-    """
-    Calcola la versione 'masked' z_+(U) come definita in Sezione 4.5.
-    
-    Y: tensore delle osservazioni (y)
-    lam: tensore della media stimata (λ_hat)
-    """
-    # 1. Calcolo di T e V
-    T = T_fun(lam)
-    V = V_fun(lam)
-    
-    # 2. Standardizzazione secondo la formula (28):
-    # z(U) = (y - λ*T(λ)) / sqrt(λ*V(λ))
-    Z = (Y - lam * T) / torch.sqrt(lam * V)
-    
-    # 3. Applicazione del blind masking (I_+):
-    # Restituisce z_i se i appartiene a I_+, altrimenti 0.
-    # Assumendo I_+ come l'indice delle Y positive (y_i > 0).
-    Z_plus = torch.where(Y > 0, Z, torch.zeros_like(Z))
-    
-    return Z_plus
-
-
-def standardize_unbiased_masked_eps(Y, lam, eps):
-    """
-    Calcola la versione 'masked' Z_eps per Y > eps.
-    
-    Y: tensore delle osservazioni (y)
-    lam: tensore della media stimata (λ_hat)
-    eps: scalare, soglia di troncamento (es. 0, 1.5, 3)
-    """
-    # 1. Calcolo di Valore Atteso e Varianza troncati
-    E_eps, Var_eps = compute_truncation_stats_eps(lam, eps)
-    
-    # 2. Standardizzazione: Z_eps = (Y - E_eps) / sqrt(Var_eps)
-    Z_eps = (Y - E_eps) / torch.sqrt(Var_eps)
-    
-    # 3. Applicazione del blind masking:
-    # Restituisce Z_eps se Y > eps, altrimenti 0.
-    Z_eps_masked = torch.where(Y > eps, Z_eps, torch.zeros_like(Z_eps))
-    
-    return Z_eps_masked
-
-# def whiteness_measure(Z: torch.Tensor) -> torch.Tensor:
-#     """
-#     Calcola W(Z) utilizzando la Proposizione 2.1 (dominio delle frequenze).
-#     Assume condizioni al contorno periodiche.
-    
-#     Z: tensor 3D (m1, m2, m3), reale.
-#     Ritorna: scalare (Tensor) rappresentante la misura di bianchezza.
-#     """
-#     if Z.ndim != 3:
-#         # Se Z ha una dimensione batch o canale (es. 1, m1, m2, m3), la rimuoviamo
-#         Z = Z.squeeze()
-#         if Z.ndim != 3:
-#             raise ValueError(f"Z deve essere 3D, ma ha shape {Z.shape}")
-
-#     # 1. Trasformata di Fourier 3D (non serve padding con condizioni periodiche)
-#     # Usiamo rfftn (Real FFT) per efficienza se Z è reale
-#     FZ = torch.fft.fftn(Z)
-    
-#     # 2. Calcolo dei moduli al quadrato |z_tilde|^2
-#     # Nota: abs() su un complesso restituisce il modulo, eleviamo alla seconda
-#     mag_sq = torch.abs(FZ)**2
-    
-#     # 3. Numeratore: Somma dei moduli alla quarta power
-#     numerator = torch.sum(mag_sq**2)
-    
-#     # 4. Denominatore: Quadrato della somma dei moduli al quadrato
-#     denominator = torch.sum(mag_sq)**2
-    
-#     if denominator == 0:
-#         raise ValueError(f"Denominatore uguale a zero")
-        
-#     return numerator / denominator
-
-
-def whiteness_measure(Z: torch.Tensor, mode="standard", cutoff=0.10):
-    """
-    Calcola W(Z) nel dominio delle frequenze.
-    
-    Parametri:
-    - Z: tensor 3D (m1, m2, m3), il residuo standardizzato.
-    - mode: "standard" (tutte le frequenze) o "highpass" (ignora le basse frequenze).
-    - cutoff: percentuale della dimensione del tensore da azzerare al centro (es. 0.10 = 10%).
-    
-    Ritorna: 
-    - wh: il valore grezzo del rapporto del Whiteness Principle.
-    - M_eff: il numero di frequenze effettivamente utilizzate (serve per la normalizzazione).
-    """
-    print(Z.shape)
-    if Z.ndim != 3:
-        Z = Z.squeeze()
-        if Z.ndim != 3:
-            raise ValueError(f"Z deve essere 3D, ma ha shape {Z.shape}")
-
-    # 1. Trasformata di Fourier 3D
-    FZ = torch.fft.fftn(Z)
-    
-    # 2. Shift: spostiamo la frequenza 0 (DC) esattamente al centro del tensore
-    # Questo ci permette di tagliare via le frequenze basse molto più facilmente
-    FZ_shifted = torch.fft.fftshift(FZ)
-    
-    # 3. Spettro di potenza (modulo al quadrato)
-    mag_sq = torch.abs(FZ_shifted)**2
-    
-    # Di default, il numero di frequenze attive è il numero totale di pixel
-    M_eff = Z.numel() 
-    
-    # 4. Applicazione del filtro passa-alto
-    if mode == "highpass":
-        s0, s1, s2 = mag_sq.shape
-        # Coordinate del centro esatto
-        c0, c1, c2 = s0 // 2, s1 // 2, s2 // 2
-        
-        # Calcoliamo quanti pixel tagliare a destra e sinistra del centro
-        # (se cutoff è 0.1, tagliamo +/- 5% dal centro)
-        r0 = max(1, int(s0 * cutoff / 2))
-        r1 = max(1, int(s1 * cutoff / 2))
-        r2 = max(1, int(s2 * cutoff / 2))
-        
-        # Azzera il blocco centrale (cioè cancella le basse frequenze)
-        mag_sq[c0-r0:c0+r0, c1-r1:c1+r1, c2-r2:c2+r2] = 0.0
-        
-        # Aggiorniamo il numero di frequenze attive sottranedo quelle azzerate
-        pixel_tagliati = (2*r0) * (2*r1) * (2*r2)
-        M_eff = M_eff - pixel_tagliati
-    
-    # 5. Numeratore e Denominatore
-    numerator = torch.sum(mag_sq**2)
-    denominator = torch.sum(mag_sq)**2
-    
-    if denominator == 0:
-        raise ValueError("Denominatore uguale a zero: o Z è vuoto, o il taglio è troppo grande.")
-        
-    return (numerator / denominator), M_eff
+# Standardizzazioni, whiteness_measure e compute_whiteness stanno in whiteness.py
+# (modulo autonomo, importabile anche da projected_gradient.py senza import circolari).
+from .whiteness import *
 
 
 def find_knee_point(mu_values, W_sum):
@@ -355,27 +140,24 @@ def RWP_PNP(dataset, parameters, hparams, mask_type="masked", eps_f=0):
         else:
             eps = eps_f
             print(f"Epsilon value for 2d is {eps}")
+    else:
+        eps = None
+
+    # Stessa misura per la W oracolo e per ogni sigma (prima: cutoff 0.60 per W_true e
+    # 'cutoff' non definito nel loop -> NameError). Configurabile da hparams.
+    wh_mode = hparams.get("wh_mode", "highpass" if is_3d else "standard")
+    wh_cutoff = hparams.get("wh_cutoff", 0.10)
+    wh_kwargs = dict(mask_type=mask_type, mode=wh_mode, cutoff=wh_cutoff, eps=eps,
+                     confocal=hparams.get("wh_confocal", False))   # True: W sulla somma dei detector
 
     wh_true = None
     if not is_realdata:
-        ground_truth = parameters["ground_truth"]
-        # Uso .view(-1, 1, 1, 1) così si adatta automaticamente a Nz
-        clean_image = physics(ground_truth) + back_vec.view(-1, 1, 1, 1)
-        clean_image_proc = clean_image.sum(1).unsqueeze(1) if is_3d else clean_image
-        
         print(f"Noise image max: {noise_image.max().item()}")
+        # W oracolo (media vera), stessa scala di W_sum (= M_eff * wh)
+        wh_true, _ = compute_whiteness(parameters["ground_truth"], noise_image, physics,
+                                       back_vec, is_3d, **wh_kwargs)
+        wh_true = wh_true.item()
 
-        if mask_type == "masked":
-            Z_true = standardize_unbiased_masked(noise_image, clean_image_proc)
-        elif mask_type == "masked_eps":
-            Z_true = standardize_unbiased_masked_eps(noise_image, clean_image_proc, eps)
-        elif mask_type == "whole":
-            Z_true = standardize(noise_image, clean_image_proc)
-        else:
-            raise ValueError(f"Metodo di masking non riconosciuto: {mask_type}")
-        wh_mode = "highpass" if is_3d else "standard"
-        wh_true, M_eff = whiteness_measure(Z_true, mode=wh_mode, cutoff=0.60)
-        
 
     # --- 3. RICERCA SULLA GRIGLIA SIGMA ---
     best_result_dict = None
@@ -389,26 +171,8 @@ def RWP_PNP(dataset, parameters, hparams, mask_type="masked", eps_f=0):
         # Esecuzione algoritmo PnP
         x_result, funct, iter_drunet, norm2_drunet, psnr_vec, ssim_vec = pnp_ism(noise_image, dataset['back_vec'], parameters, device)
       
-        lambda_d = physics(x_result) + back_vec.view(-1, 1, 1, 1)
-        if is_3d:
-            lambda_d = lambda_d.sum(1).unsqueeze(1)
-        
-        # Calcolo di Z per il risultato corrente
-        if mask_type == "masked":
-            Z = standardize_unbiased_masked(noise_image, lambda_d) 
-            Z_mean = torch.mean(Z)
-            # Z = Z - Z_mean 
-        elif mask_type == "masked_eps":
-            Z = standardize_unbiased_masked_eps(noise_image, lambda_d, eps)
-        elif mask_type == "whole":
-            Z = standardize(noise_image, lambda_d)
-        else:
-            raise ValueError(f"Metodo di masking non riconosciuto: {mask_type}")
-            
-        # Metriche Whiteness
-        wh_mode = "highpass" if is_3d else "standard"
-        wh, M_eff = whiteness_measure(Z, mode=wh_mode, cutoff=cutoff)
-        W_sum[i] = M_eff * wh
+        # Whiteness del residuo (in 3D il background viene aggiunto una sola volta, dopo la somma dei piani)
+        W_sum[i], _ = compute_whiteness(x_result, noise_image, physics, back_vec, is_3d, **wh_kwargs)
         
         # Calcolo Metriche PSNR/SSIM (solo per dati simulati)
         if not is_realdata:
@@ -433,34 +197,6 @@ def RWP_PNP(dataset, parameters, hparams, mask_type="masked", eps_f=0):
             min_distance = W_sum[i]
 
     return W_sum, psnr_vecs, ssim_vecs, sigma_best, best_result_dict, wh_true
-
-def compute_whiteness(x_curr, noise_image,  physics, back_vec, is_3d, mask_type = 'masked'):
-        
-    lambda_d = physics(x_curr) + back_vec.view(-1, 1, 1, 1)
-    if is_3d :
-        lambda_d = lambda_d.sum(1).unsqueeze(1)
-    
-    # Calcolo di Z per il risultato corrente
-    if mask_type == "masked":
-        Z = standardize_unbiased_masked(noise_image, lambda_d) 
-        Z_mean = torch.mean(Z)
-    elif mask_type == "masked_eps":
-        # x1 = x_curr[:,0:1] 
-        # # x1_masked = x1[x1 != 0]
-        # eps = x1.mean() if is_3d else eps_f
-        Z = standardize_unbiased_masked_eps(noise_image, lambda_d, eps = 1-5)
-        Z_mean = torch.mean(Z)
-    elif mask_type == "whole":
-        Z = standardize(noise_image, lambda_d)
-        Z_mean = torch.mean(Z)
-    else:
-        raise ValueError(f"Metodo di masking non riconosciuto: {mask_type}")
-    
-    # Metriche Whiteness
-    wh, M_eff = whiteness_measure(Z, mode="highpass", cutoff=0.10)
-    W_sum = M_eff * wh
-    
-    return W_sum, Z_mean
 
 # def RWP_Adam_1Step(dataset, parameters, hparams, optim=Pgd_Backtracking,
 #                    algorithm="pgd", mask_type="masked", eps=1, max_outer_iter=100, lrate = 5e-3, stepsize = 20, gamma = 0.5):

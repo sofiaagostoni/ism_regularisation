@@ -9,7 +9,8 @@ from skimage.metrics import structural_similarity
 import torch
 import math
 from tqdm import tqdm
-# from .white_opt_princ import compute_whiteness
+from .whiteness import compute_whiteness
+from .microssim_torch import micro_ssim_torch
 from.metrics import *
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -63,10 +64,35 @@ class BaseISMSolver:
         self.callback = parameters.get("callback", None)
         self.log_interval = parameters.get("log_interval", 100) # Default: log ogni 100 iterazioni
 
+        # --- MicroSSIM (solo dati simulati, piano a fuoco nel 3D) ---
+        # microssim_every = n > 0: ogni n iterazioni in results['microssim'] (NaN altrove), su GPU
+        # (microssim_torch.py, stessa definizione della libreria microssim); 0 = mai.
+        # results['microssim_final'] = MicroSSIM dell'iterata finale, sempre.
+        self.ms_every = parameters.get("microssim_every", 1)
+
+        # --- Whiteness del residuo ---
+        # Calcolata SEMPRE sull'iterata finale, stack e confocale:
+        #   results['whiteness'] / ['z_mean']                     stack dei 25 detector
+        #   results['whiteness_confocal'] / ['z_mean_confocal']   detector sommati
+        # whiteness_every = n > 0: anche ogni n iterazioni (results['whiteness_hist'], NaN altrove;
+        # stack o confocale secondo whiteness_confocal).
+        self.wh_every = parameters.get("whiteness_every", 0)
+        self.wh_kwargs = dict(mask_type=parameters.get("whiteness_mask", "masked"),
+                              mode=parameters.get("whiteness_mode", "standard"),
+                              cutoff=parameters.get("whiteness_cutoff", 0.10),
+                              eps=parameters.get("whiteness_eps", None),
+                              confocal=parameters.get("whiteness_confocal", False))
+
+    def _whiteness(self, x, y):
+        return compute_whiteness(x, y, self.physics, self.back, self.is_3d, **self.wh_kwargs)
+
     def _effective_L_max(self):
         """Restituisce L_max effettivo in base all'algoritmo."""
         if self.algorithm == "pgd":
-            return self.params["Lip_reg"] + 8 * self.lam / 1e-2
+            # lam_lipschitz: peso massimo della TV se la prior ha i lambda al suo interno
+            # (es. PlaneWeightedPrior con lam = 1); di default lam
+            lam_L = self.params.get("lam_lipschitz", self.lam)
+            return self.params["Lip_reg"] + 8 * lam_L / 1e-2
         if self.algorithm == 'md':
             return torch.norm(self.y,1).sum().item()
         return self.L_max
@@ -153,6 +179,13 @@ class BaseISMSolver:
             psnr_vec = torch.zeros(self.max_iter, device=self.device)
             ssim_vec = torch.zeros(self.max_iter, device=self.device)
             norm2_vec = torch.zeros(self.max_iter, device=self.device)
+            # RMSE senza normalizzazione: ||x - gt|| / sqrt(N) sul piano a fuoco (gt = flux * immagine,
+            # stesse unità della ricostruzione), coerente con la PSNR raw
+            rmse_raw_vec = torch.zeros(self.max_iter, device=self.device)
+            ms_vec = torch.full((self.max_iter,), float('nan'), device=self.device, dtype=torch.float64)
+
+        wh_hist = (torch.full((self.max_iter,), float('nan'), device=self.device)
+                   if self.wh_every > 0 else None)
 
         for k in tqdm(range(self.max_iter), desc=f"iter_{self.__class__.__name__}_{self.algorithm.upper()}"):
             
@@ -181,12 +214,35 @@ class BaseISMSolver:
                 psnr_vec[k] = psnr(x_gt_norm, x_next_norm)
                 ssim_vec[k] = ssim(x_gt_norm, x_next_norm)
                 norm2_vec[k] = torch.linalg.norm(x_gt_norm - x_next_norm)
+                x_gt_in = x_gt[:, 1:2] if self.is_3d else x_gt
+                rmse_raw_vec[k] = torch.sqrt(torch.mean((x_next_err - x_gt_in) ** 2))
+                if self.ms_every > 0 and k % self.ms_every == 0:
+                    ms_vec[k] = micro_ssim_torch(x_gt_norm, x_next_norm)
+
+            if wh_hist is not None and k % self.wh_every == 0:
+                wh_hist[k], _ = self._whiteness(x_next, y)
+
+            # --- CALLBACK (es. wandb) ---
+            if self.callback is not None and (k % self.log_interval == 0 or k == self.max_iter - 1):
+                current_metrics = {"Functional": funct[k].item(), "Iter_Error": iter_err[k].item()}
+                if not self.is_realdata:
+                    current_metrics.update({"PSNR": psnr_vec[k].item(), "SSIM": ssim_vec[k].item(),
+                                            "NORM2": norm2_vec[k].item(), "KL_METRIC": diff_fid[k].item()})
+                    if not torch.isnan(ms_vec[k]):
+                        current_metrics["MICROSSIM"] = ms_vec[k].item()
+                if wh_hist is not None and not torch.isnan(wh_hist[k]):
+                    current_metrics["WHITENESS"] = wh_hist[k].item()
+                self.callback(iteration=k, x_curr=x_next, metrics=current_metrics)
+
             # # --- CONVERGENZA ---
             if iter_err[k] < self.tollerance:
                 print(f"Convergence reached at iter = {k}")
-                funct, iter_err, whiteness = funct[:k], iter_err[:k], whiteness[:k]
+                funct, iter_err = funct[:k], iter_err[:k]
+                if wh_hist is not None:
+                    wh_hist = wh_hist[:k]
                 if not self.is_realdata:
                     diff_fid, psnr_vec, ssim_vec, norm2_vec = diff_fid[:k], psnr_vec[:k], ssim_vec[:k], norm2_vec[:k]
+                    ms_vec, rmse_raw_vec = ms_vec[:k], rmse_raw_vec[:k]
                 break
             
 
@@ -212,11 +268,30 @@ class BaseISMSolver:
             #         ssim_vec = ssim_vec[:k+1]
             #     break
 
-        return {'x_result': state['x_curr'], 'funct': funct, 'iter_err': iter_err, 'whiteness': whiteness, 'L_history': state['L_history'], 'L_th': self._effective_L_max(),  
+        # iterata finale: whiteness dello stack (25 detector) e confocale (detector sommati)
+        wh_cfg = {k: v for k, v in self.wh_kwargs.items() if k != "confocal"}
+        whiteness, z_mean = compute_whiteness(state['x_curr'], y, self.physics, self.back, self.is_3d,
+                                              confocal=False, **wh_cfg)
+        whiteness_conf, z_mean_conf = compute_whiteness(state['x_curr'], y, self.physics, self.back,
+                                                        self.is_3d, confocal=True, **wh_cfg)
+        ms_final = None
+        if not self.is_realdata:
+            x_gt = self.params["ground_truth"]
+            x_fin = state['x_curr'][:, 1:2] if self.is_3d else state['x_curr']
+            ms_final = micro_ssim_torch(x_gt[:, 1:2] if self.is_3d else x_gt, x_fin).item()
+
+        return {'x_result': state['x_curr'], 'funct': funct, 'iter_err': iter_err,
+                'whiteness': whiteness.item(), 'z_mean': z_mean.item(),
+                'whiteness_confocal': whiteness_conf.item(), 'z_mean_confocal': z_mean_conf.item(),
+                'whiteness_hist': wh_hist,
+                'whiteness_cfg': dict(self.wh_kwargs), 'L_history': state['L_history'], 'L_th': self._effective_L_max(),  
                 'diff_fid': None if self.is_realdata else diff_fid,
                 'psnr': None if self.is_realdata else psnr_vec,
                 'ssim': None if self.is_realdata else ssim_vec,
-                'norm2':None if self.is_realdata else norm2_vec}
+                'microssim': None if self.is_realdata else ms_vec,
+                'microssim_final': ms_final,
+                'norm2':None if self.is_realdata else norm2_vec,
+                'rmse_raw': None if self.is_realdata else rmse_raw_vec}
 
 
 # ==========================================

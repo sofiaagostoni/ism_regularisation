@@ -17,7 +17,7 @@ from opt_functions.Solver_functions import *
 from opt_functions.Data_manager.real_data_load import *
 from opt_functions.Solver_functions.projected_gradient import *
 from opt_functions.Solver_functions.regularizations import *
-from opt_functions.Solver_functions.white_opt_princ import *
+from opt_functions.Solver_functions.white_opt_pnp import *
 from opt_functions.Solver_functions.Kulback_libler import *
 
 from microssim import MicroSSIM, micro_structural_similarity
